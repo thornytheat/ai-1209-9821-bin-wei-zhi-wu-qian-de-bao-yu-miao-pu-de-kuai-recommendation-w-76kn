@@ -7,7 +7,9 @@ from .contracts import (
     IdempotencyConflictError,
     OptimisticLockConflictError,
     PlotCommitRecord,
+    RetractionReceipt,
     RollbackOutcome,
+    StoredCommitPayload,
 )
 from .service import BotanicWalDbService
 
@@ -19,5 +21,7 @@ __all__ = [
     "IdempotencyConflictError",
     "OptimisticLockConflictError",
     "PlotCommitRecord",
+    "RetractionReceipt",
     "RollbackOutcome",
+    "StoredCommitPayload",
 ]

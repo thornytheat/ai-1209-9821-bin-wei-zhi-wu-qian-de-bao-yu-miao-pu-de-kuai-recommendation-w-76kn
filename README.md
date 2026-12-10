@@ -23,6 +23,9 @@ PYTHONPATH=src python3 -m endemic_nursery_rank.cli demo
 # 运行吞吐、P95 延迟与峰值内存基准
 PYTHONPATH=src python3 -m endemic_nursery_rank.cli bench --items 400 --batches 4
 
+# 验证万块地撤回的 3 秒 / 64MiB SLA 与重启幂等
+PYTHONPATH=src python3 -m endemic_nursery_rank.cli retract-bench --items 10000 --batches 10
+
 # 运行单条/微批/全批/乱序/多分片/填充等价探测与回滚隔离演练
 PYTHONPATH=src python3 -m endemic_nursery_rank.cli fault-replay
 
@@ -53,7 +56,7 @@ PYTHONPATH=src python3 -m endemic_nursery_rank.cli serve --host 127.0.0.1 --port
 - `POST /api/v1/nursery/commit`：提交苗圃地块候选项微批，执行因果过滤、标准化、霜袋隔离、高精度归约与 WAL 持久化。
 - `GET /api/v1/nursery/epochs`：查询活跃检查点、历史版本链、提交记录与霜袋冻结清单。
 - `POST /api/v1/nursery/rollback`：回滚账本至指定历史检查点，严格递增策略版本并清空下游过期梯度缓存。
-- `POST /api/v1/nursery/retract`：撤回迟到或失效批次，重新计算精确剩余总分与重排摘要。
+- `POST /api/v1/nursery/retract`：撤回迟到或失效批次，基于持久化地块负载对全部在役批次做等价重放，重建与“只上报有效批次”一致的精确剩余总分、重排顺序、四维权重与霜冻挂起单；重启后重试同一撤回原样返回首次回执且不新增版本。
 
 详细接口契约与数据模型见 [docs/SPEC.md](docs/SPEC.md)，系统架构与数据流见 [docs/DESIGN.md](docs/DESIGN.md)。
 

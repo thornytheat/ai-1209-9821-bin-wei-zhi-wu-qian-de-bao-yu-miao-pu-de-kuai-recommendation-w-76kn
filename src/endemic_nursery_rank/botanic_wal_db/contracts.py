@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 
 class OptimisticLockConflictError(RuntimeError):
@@ -78,3 +79,26 @@ class RollbackOutcome:
     invalidated_commit_keys: tuple[str, ...]
     released_hold_ids: tuple[str, ...]
     restored_weights_json: str
+
+
+@dataclass(frozen=True)
+class StoredCommitPayload:
+    """Durable canonicalized plot payload required to replay a commit after restart."""
+
+    commit_key: str
+    plots_json: str
+    micro_batch_size: int
+    season_cutoff_ts: int
+    plots_sha256: str
+    created_ts: int
+
+
+@dataclass(frozen=True)
+class RetractionReceipt:
+    """Immutable original result of a retraction, returned verbatim on idempotent retry."""
+
+    commit_key: str
+    epoch_id: int
+    policy_version: int
+    receipt: dict[str, Any]
+    created_ts: int

@@ -7,6 +7,7 @@ from dataclasses import asdict
 import json
 import os
 from pathlib import Path
+import tempfile
 import time
 import tracemalloc
 from typing import Sequence
@@ -97,6 +98,106 @@ def run_bench(items: int = 400, batches: int = 4) -> dict[str, object]:
     }
 
 
+def run_retract_bench(
+    items: int = 10000,
+    batches: int = 10,
+    db_path: str | None = None,
+) -> dict[str, object]:
+    """Build an N-plot ledger, restart from the file DB, and time one durable retraction."""
+    if items < 4 or batches < 1:
+        raise ValueError("items must be >= 4 and batches >= 1")
+    parity = NurseryParityService()
+    plots = parity.generate_synthetic_plots(items)
+    cutoff_ts = 1767225600
+
+    own_tmp: tempfile.TemporaryDirectory[str] | None = None
+    resolved_db = db_path
+    if resolved_db is None:
+        own_tmp = tempfile.TemporaryDirectory(prefix="nursery_retract_bench_")
+        resolved_db = str(Path(own_tmp.name) / "retract_bench.sqlite3")
+
+    try:
+        setup = NurseryRankPipeline(resolved_db)
+        chunk_size = max(1, (len(plots) + batches - 1) // batches)
+        active_ver = 1
+        try:
+            for idx in range(batches):
+                chunk = plots[idx * chunk_size : (idx + 1) * chunk_size]
+                if not chunk:
+                    continue
+                committed = setup.submit_batch(
+                    commit_key=f"retbench_batch_{idx:02d}",
+                    candidates=chunk,
+                    season_cutoff_ts=cutoff_ts,
+                    expected_policy_version=active_ver,
+                    micro_batch_size=4,
+                )
+                active_ver = committed["policy_version"]
+            late_batch = [
+                PlotCandidate(
+                    "RETBENCH-LATE-001", "TAXUS_YUNNANENSIS", "cangshan_east", "shard_retbench_frost",
+                    cutoff_ts - 10, 6.3, 1320.0, 0.66, 0.78, -42.0, 1.2,
+                ),
+                PlotCandidate(
+                    "RETBENCH-LATE-002", "TAXUS_YUNNANENSIS", "cangshan_east", "shard_retbench_frost",
+                    cutoff_ts - 9, 6.31, 1321.0, 0.67, 0.79, -41.0, 1.1,
+                ),
+            ]
+            late = setup.submit_batch(
+                commit_key="retbench_late",
+                candidates=late_batch,
+                season_cutoff_ts=cutoff_ts,
+                expected_policy_version=active_ver,
+                micro_batch_size=2,
+            )
+            active_ver = late["policy_version"]
+        finally:
+            setup.close()
+
+        # Simulate a service restart: a brand-new pipeline opens the same durable ledger.
+        pipeline = NurseryRankPipeline(resolved_db)
+        try:
+            tracemalloc.start()
+            t0 = time.perf_counter()
+            retract_res = pipeline.retract_batch(
+                commit_key="retbench_late", expected_policy_version=active_ver
+            )
+            retract_ms = (time.perf_counter() - t0) * 1000.0
+            _, peak_bytes = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+
+            t0 = time.perf_counter()
+            retry_res = pipeline.retract_batch("retbench_late")
+            retry_ms = (time.perf_counter() - t0) * 1000.0
+            epoch_count = len(pipeline.get_epochs_snapshot()["epochs"])
+        finally:
+            pipeline.close()
+    finally:
+        if own_tmp is not None:
+            own_tmp.cleanup()
+
+    sla_time_ok = retract_ms < 3000.0
+    sla_memory_ok = peak_bytes < 64 * 1024 * 1024
+    return {
+        "command": "retract-bench",
+        "items": items,
+        "batches": batches,
+        "db_path": resolved_db,
+        "retract_ms": round(retract_ms, 2),
+        "retract_under_3s": sla_time_ok,
+        "peak_trace_memory_mib": round(peak_bytes / (1024.0 * 1024.0), 2),
+        "peak_memory_under_64mib": sla_memory_ok,
+        "sla_passed": sla_time_ok and sla_memory_ok,
+        "idempotent_retry_ms": round(retry_ms, 3),
+        "retry_idempotent": bool(retry_res["idempotent_replay"]),
+        "retraction_epoch_id": retract_res["epoch_id"],
+        "retraction_policy_version": retract_res["policy_version"],
+        "remaining_plots": retract_res["remaining_plots"],
+        "epoch_count_after_retry": epoch_count,
+        "retry_same_epoch": retry_res["epoch_id"] == retract_res["epoch_id"],
+    }
+
+
 def run_fault_replay(sample_path: Path | None = None) -> dict[str, object]:
     """Run full cross-topology parity, stale-policy fencing, rollback, and retraction replay."""
     resolved = _default_sample_path() if sample_path is None else sample_path
@@ -127,6 +228,14 @@ def build_parser() -> argparse.ArgumentParser:
     fault_p = sub.add_parser("fault-replay", help="Verify topology parity and rollback fault isolation")
     fault_p.add_argument("--dataset", type=Path, default=None, help="Optional JSON dataset path")
 
+    retract_bench_p = sub.add_parser(
+        "retract-bench",
+        help="Benchmark durable retraction of a 10k-plot ledger against 3s / 64MiB SLA",
+    )
+    retract_bench_p.add_argument("--items", type=int, default=10000, help="Number of synthetic nursery plots")
+    retract_bench_p.add_argument("--batches", type=int, default=10, help="Number of valid sequential commits")
+    retract_bench_p.add_argument("--db-path", default=None, help="Reuse a SQLite ledger path (default: temp DB)")
+
     serve_p = sub.add_parser("serve", help="Start HTTP API server")
     serve_p.add_argument("--host", default="127.0.0.1", help="Bind host address")
     serve_p.add_argument("--port", type=int, default=8080, help="Bind port")
@@ -152,6 +261,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = run_fault_replay(args.dataset)
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
         return 0 if result["report"]["all_passed"] else 1
+    if args.command == "retract-bench":
+        result = run_retract_bench(items=args.items, batches=args.batches, db_path=args.db_path)
+        print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0 if result["sla_passed"] and result["retry_same_epoch"] else 1
     if args.command == "serve":
         pipeline = NurseryRankPipeline(db_path=args.db_path)
         server = create_http_server(args.host, args.port, pipeline)
